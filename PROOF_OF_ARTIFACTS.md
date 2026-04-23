@@ -17,12 +17,12 @@
 │  │ C2 (hub) │  │ kova     │  │ cochran  │        │
 │  └─────────┘  └─────────┘  └─────────┘        │
 │       │            │             │               │
-│       └──── tmuxisfree binary ───┘               │
+│       └──── tmux-harness binary ───┘               │
 │             dispatch / peek / unblock            │
 │             backlog / sponge / qa                │
 └─────────────────────────────────────────────────┘
        │
-  ~/.tmuxisfree/backlog/*.stack  (file-backed LIFO)
+  ~/.tmux-harness/backlog/*.stack  (file-backed LIFO)
 ```
 
 ## Build Output
@@ -44,7 +44,7 @@
 | Total commits | 10 |
 | Release profile | opt-level='z', lto=true, codegen-units=1, panic='abort', strip=true |
 | Tests | Via exopack triple_sims gate (optional feature) |
-| QA | `tmuxisfree qa` broadcasts build+clippy+status to all panes |
+| QA | `tmux-harness qa` broadcasts build+clippy+status to all panes |
 
 ## Named Inventions & Techniques
 
@@ -60,7 +60,7 @@
 
 ## Comparisons
 
-| Feature | tmuxisfree | LangChain | CrewAI |
+| Feature | tmux-harness | LangChain | CrewAI |
 |---------|-----------|-----------|--------|
 | Binary size | 493KB | ~200MB (Python + deps) | ~150MB |
 | Language | Rust | Python | Python |
@@ -75,18 +75,18 @@
 
 ```bash
 # Clone, build, run. That's it.
-git clone https://github.com/cochranblock/tmuxisfree
-cd tmuxisfree
+git clone https://github.com/cochranblock/tmux-harness
+cd tmux-harness
 cargo build --release
-ls -lh target/release/tmuxisfree   # 493KB
-cp target/release/tmuxisfree ~/bin/
+ls -lh target/release/tmux-harness   # 493KB
+cp target/release/tmux-harness ~/bin/
 
 # Fleet operations
-tmuxisfree status -s c2            # see what's running
-tmuxisfree dispatch kova "cargo check"  # send task to a pane
-tmuxisfree broadcast "git pull"    # broadcast to all panes
-tmuxisfree push kova "fix the bug" # queue a task
-tmuxisfree drain kova              # auto-dispatch backlog
+tmux-harness status -s c2            # see what's running
+tmux-harness dispatch kova "cargo check"  # send task to a pane
+tmux-harness broadcast "git pull"    # broadcast to all panes
+tmux-harness push kova "fix the bug" # queue a task
+tmux-harness drain kova              # auto-dispatch backlog
 ```
 
 ---

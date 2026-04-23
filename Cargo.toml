@@ -2,12 +2,12 @@
 # Contributors: GotEmCoach, KOVA, Claude Opus 4.6
 
 [package]
-name = "tmuxisfree"
+name = "tmux-harness"
 version = "0.1.0"
 edition = "2024"
 description = "Free AI orchestration via tmux + Claude Code. LangChain replacement. Zero Python. Zero cloud. Each pane is a siloed AI agent working on a project directory."
 license = "Unlicense"
-repository = "https://github.com/cochranblock/tmuxisfree"
+repository = "https://github.com/cochranblock/tmux-harness"
 keywords = ["tmux", "ai-orchestration", "langchain-alternative", "claude", "multi-agent"]
 categories = ["command-line-utilities", "development-tools"]
 
@@ -29,7 +29,7 @@ optional = true
 features = ["triple_sims"]
 
 [[bin]]
-name = "tmuxisfree"
+name = "tmux-harness"
 path = "src/main.rs"
 
 [profile.release]

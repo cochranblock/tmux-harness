@@ -22,9 +22,9 @@ This document exists because AI-assisted code has a trust problem. Anyone can ge
 
 ## Context
 
-**tmuxisfree** is a LangChain replacement. Zero Python. Zero cloud. Each tmux pane is a siloed AI agent working on a project directory. One 493KB Rust binary replaces an entire multi-agent orchestration framework.
+**tmux-harness** is a LangChain replacement. Zero Python. Zero cloud. Each tmux pane is a siloed AI agent working on a project directory. One 493KB Rust binary replaces an entire multi-agent orchestration framework.
 
-The insight: tmux already solves session management, pane isolation, and terminal multiplexing. Instead of building another orchestration framework from scratch, tmuxisfree treats tmux as the runtime and adds dispatch, retry, rate-limit handling, and backlog management on top. The result is a fleet controller that runs 28+ AI agents from a single terminal session.
+The insight: tmux already solves session management, pane isolation, and terminal multiplexing. Instead of building another orchestration framework from scratch, tmux-harness treats tmux as the runtime and adds dispatch, retry, rate-limit handling, and backlog management on top. The result is a fleet controller that runs 28+ AI agents from a single terminal session.
 
 ---
 
@@ -86,7 +86,7 @@ The insight: tmux already solves session management, pane isolation, and termina
 **Why:** Path dependencies break on clone. README claimed features that didn't exist yet (28-session fleet, fleet.toml config). Session flag inconsistency was a usability bug — some subcommands used `-s`, others didn't accept it at all. Backlog solves the "send 5 tasks to a busy pane and 4 get lost" problem.
 **Commit:** `3820121` (exopack decouple), `73f040f` (truth audit), `c9404a2` (session flag), `b0c8c72` (backlog)
 **AI Role:** AI implemented all code changes, backlog module, and README corrections. Human identified the path dep problem, directed the truth audit scope, and invented the backlog stack pattern.
-**Proof:** `cargo build` succeeds from clean clone. `tmuxisfree push/pop/drain` working.
+**Proof:** `cargo build` succeeds from clean clone. `tmux-harness push/pop/drain` working.
 
 ### 2026-04-05 — Mobile/Desktop Mode + Focus/Home Navigation
 

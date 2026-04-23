@@ -1,6 +1,6 @@
 // Unlicense — cochranblock.org
 // Contributors: GotEmCoach, KOVA, Claude Opus 4.6
-//! tmuxisfree — AI orchestration via tmux + Claude Code.
+//! tmux-harness — AI orchestration via tmux + Claude Code.
 //! LangChain replacement. Zero Python. Zero cloud.
 //! Each pane = one AI agent siloed to a project directory.
 
@@ -10,7 +10,7 @@ use std::process::Command;
 const DEFAULT_SESSION: &str = "kova-c2";
 
 #[derive(Parser)]
-#[command(name = "tmuxisfree", about = "AI fleet orchestration via tmux. LangChain is dead.")]
+#[command(name = "tmux-harness", about = "AI fleet orchestration via tmux. LangChain is dead.")]
 enum Cmd {
     /// Initialize a new fleet session with project panes
     Init {
@@ -761,7 +761,7 @@ mod focus {
             send_keys(session, window, &wrapped)?;
             eprintln!("[{}] dispatched — auto-return to C2 on completion", window);
         } else {
-            eprintln!("[{}] focused — use `tmuxisfree home` to return", window);
+            eprintln!("[{}] focused — use `tmux-harness home` to return", window);
         }
         Ok(())
     }
@@ -782,7 +782,7 @@ mod backlog {
     use std::path::PathBuf;
 
     fn stack_dir() -> PathBuf {
-        let dir = dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")).join(".tmuxisfree/backlog");
+        let dir = dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")).join(".tmux-harness/backlog");
         let _ = fs::create_dir_all(&dir);
         dir
     }

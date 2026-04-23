@@ -1,4 +1,4 @@
-# tmuxisfree
+# tmux-harness
 
 **LangChain is dead. tmux is free.**
 
@@ -8,7 +8,7 @@ Part of the [CochranBlock](https://cochranblock.org) ecosystem — veteran-owned
 
 ## What it does
 
-You have 15 projects. You open 15 tmux panes. Each pane runs `claude` in a project directory. tmuxisfree dispatches tasks, monitors progress, retries on rate limits, approves permission prompts, and reports status. That's it.
+You have 15 projects. You open 15 tmux panes. Each pane runs `claude` in a project directory. tmux-harness dispatches tasks, monitors progress, retries on rate limits, approves permission prompts, and reports status. That's it.
 
 No LangChain. No Python. No vector databases. No prompt chains. No API wrappers. Just tmux + claude + a ~500 KB Rust binary.
 
@@ -16,8 +16,8 @@ No LangChain. No Python. No vector databases. No prompt chains. No API wrappers.
 
 ```bash
 # From source (not yet on crates.io)
-git clone https://github.com/cochranblock/tmuxisfree
-cd tmuxisfree
+git clone https://github.com/cochranblock/tmux-harness
+cd tmux-harness
 cargo install --path .
 ```
 
@@ -25,44 +25,44 @@ cargo install --path .
 
 ```bash
 # Dispatch a task to one pane (retry + backoff)
-tmuxisfree dispatch pixel-forge "fix the build error"
+tmux-harness dispatch pixel-forge "fix the build error"
 
 # Broadcast to all panes (staggered)
-tmuxisfree broadcast "update docs and push"
+tmux-harness broadcast "update docs and push"
 
 # Sponge mesh — handles rate limits automatically
-tmuxisfree sponge "run cargo audit and fix vulnerabilities"
+tmux-harness sponge "run cargo audit and fix vulnerabilities"
 
 # Check fleet status
-tmuxisfree status
+tmux-harness status
 
 # Peek at a pane
-tmuxisfree peek pixel-forge
+tmux-harness peek pixel-forge
 
 # Start the unblock daemon (auto-approves prompts)
-tmuxisfree unblock
+tmux-harness unblock
 
 # QA sweep — build + clippy + test all panes
-tmuxisfree qa
+tmux-harness qa
 
 # Export fleet layout
-tmuxisfree layout
+tmux-harness layout
 
 # Mobile/desktop mode switching
-tmuxisfree mobile    # compact bottom bar, hide idle
-tmuxisfree desktop   # full top bar, all visible
+tmux-harness mobile    # compact bottom bar, hide idle
+tmux-harness desktop   # full top bar, all visible
 
 # Focus a window (auto-return to C2 when done)
-tmuxisfree focus cochranblock -c "cargo build"
-tmuxisfree home      # return to C2
+tmux-harness focus cochranblock -c "cargo build"
+tmux-harness home      # return to C2
 
 # Task backlog (queue work for later)
-tmuxisfree push cochranblock "fix nav CSS"
-tmuxisfree push cochranblock "add dark mode"
-tmuxisfree backlog             # show all backlogs
-tmuxisfree pop cochranblock    # pop top task and dispatch
-tmuxisfree drain cochranblock  # auto-dispatch all, wait for idle between
-tmuxisfree clear cochranblock  # clear backlog
+tmux-harness push cochranblock "fix nav CSS"
+tmux-harness push cochranblock "add dark mode"
+tmux-harness backlog             # show all backlogs
+tmux-harness pop cochranblock    # pop top task and dispatch
+tmux-harness drain cochranblock  # auto-dispatch all, wait for idle between
+tmux-harness clear cochranblock  # clear backlog
 ```
 
 ## Fleet Config
@@ -88,7 +88,7 @@ dir = "~/kova"
 Then spin it up:
 
 ```bash
-tmuxisfree init -c fleet.toml
+tmux-harness init -c fleet.toml
 ```
 
 Creates the tmux session, one window per pane, `cd`s to each dir, and starts `claude` in every pane (2s stagger to avoid rate limits). Skips any pane whose directory doesn't exist.
@@ -103,7 +103,7 @@ Creates the tmux session, one window per pane, `cd`s to each dir, and starts `cl
 
 ## Why not LangChain?
 
-| | LangChain | tmuxisfree |
+| | LangChain | tmux-harness |
 |---|-----------|------------|
 | Language | Python | Rust |
 | Size | 50+ MB with deps | ~500 KB |
@@ -115,7 +115,7 @@ Creates the tmux session, one window per pane, `cd`s to each dir, and starts `cl
 
 ## Part of the CochranBlock ecosystem
 
-tmuxisfree is one piece of a zero-cloud stack built entirely in Rust:
+tmux-harness is one piece of a zero-cloud stack built entirely in Rust:
 
 - **[kova](https://github.com/cochranblock/kova)** — Augment engine. Local AI, distributed C2, tokenized commands.
 - **[approuter](https://github.com/cochranblock/approuter)** — Reverse proxy + Cloudflare tunnel manager. One binary replaces nginx + certbot + cloudflared.
