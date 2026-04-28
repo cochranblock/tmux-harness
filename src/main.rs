@@ -30,6 +30,10 @@ enum Cmd {
         /// Session name
         #[arg(short, long, default_value = DEFAULT_SESSION)]
         session: String,
+        /// Open a live-follow split in C2 window 0 and snap focus back to C2.
+        /// Split auto-closes when target returns IDLE.
+        #[arg(short, long)]
+        follow: bool,
     },
     /// Broadcast a task to all panes (staggered)
     Broadcast {
@@ -60,6 +64,32 @@ enum Cmd {
         lines: usize,
         #[arg(short, long, default_value = DEFAULT_SESSION)]
         session: String,
+    },
+    /// Live-follow a pane's output in-place (clears + redraws every second).
+    /// Auto-exits after the target returns IDLE (following at least one tick of work).
+    /// Typically invoked inside a tmux split by `dispatch --follow`.
+    Follow {
+        /// Window name or index to follow
+        window: String,
+        #[arg(short, long, default_value = DEFAULT_SESSION)]
+        session: String,
+        /// Lines of scrollback to render
+        #[arg(short, long, default_value = "60")]
+        lines: usize,
+        /// Run forever — do not auto-close when target IDLEs
+        #[arg(long)]
+        no_auto_close: bool,
+    },
+    /// Open a live-follow split on a pane in C2 window 0 WITHOUT dispatching.
+    /// Snaps focus back to C2. Split auto-closes when target IDLEs.
+    Watch {
+        /// Window name or index to watch
+        window: String,
+        #[arg(short, long, default_value = DEFAULT_SESSION)]
+        session: String,
+        /// Split size as percentage of C2 window width
+        #[arg(short, long, default_value = "40")]
+        pct: u16,
     },
     /// Start the unblock daemon — auto-approves permission prompts + flushes pasted text
     Unblock {
@@ -159,11 +189,13 @@ fn main() -> anyhow::Result<()> {
     let cmd = Cmd::parse();
     match cmd {
         Cmd::Init { session, config } => init::f0(&session, &config),
-        Cmd::Dispatch { window, message, session } => dispatch::f10(&session, &window, &message),
+        Cmd::Dispatch { window, message, session, follow } => dispatch::f10(&session, &window, &message, follow),
         Cmd::Broadcast { message, stagger, session } => broadcast::f20(&session, &message, stagger),
         Cmd::Sponge { message, session } => sponge::f30(&session, &message),
         Cmd::Status { session } => status::f40(&session),
         Cmd::Peek { window, lines, session } => peek::f50(&session, &window, lines),
+        Cmd::Follow { window, session, lines, no_auto_close } => follow::f55(&session, &window, lines, !no_auto_close),
+        Cmd::Watch { window, session, pct } => follow::f56(&session, &window, pct),
         Cmd::Unblock { session, interval } => unblock::f60(&session, interval),
         Cmd::Qa { session } => qa::f70(&session),
         Cmd::Layout { session } => layout::f80(&session),
@@ -338,18 +370,40 @@ mod init {
 
 mod dispatch {
     use super::*;
-    /// f10: Dispatch with retry + backoff
-    pub fn f10(session: &str, window: &str, message: &str) -> anyhow::Result<()> {
+    /// f10: Dispatch with retry + backoff. If `follow`, also open a live split
+    /// in C2 window 0 before sending (snaps focus back to C2).
+    ///
+    /// Accept-detection: snapshot BEFORE send, snapshot AFTER, and only declare
+    /// "accepted" if a Claude activity glyph (✻/✶/✽/●) or a tool-block header
+    /// appears that was NOT in the pre-snapshot. Prevents false positives from
+    /// stale glyphs left over from a prior dispatch.
+    pub fn f10(session: &str, window: &str, message: &str, follow: bool) -> anyhow::Result<()> {
+        if follow {
+            if let Err(e) = super::follow::open_split(session, window, 40) {
+                eprintln!("[w{}] follow split failed: {} — continuing with plain dispatch", window, e);
+            }
+        }
         let max_retries = 10;
         let base_delay = std::time::Duration::from_secs(3);
 
         for attempt in 1..=max_retries {
+            // Snapshot BEFORE send so we can diff for fresh activity markers
+            let before = capture_pane(session, window, 30).unwrap_or_default();
+            let before_count = activity_count(&before);
+
             send_keys(session, window, message)?;
             std::thread::sleep(base_delay);
 
-            if has_pasted_text(session, window) {
-                send_keys(session, window, "")?;
-                std::thread::sleep(std::time::Duration::from_secs(2));
+            // Long multi-line pastes often land as a "Pasted text #N +K lines"
+            // block in Claude Code that needs an explicit Enter to submit.
+            // Poll a few times (message may take >1s to render the paste block).
+            for _ in 0..3 {
+                if has_pasted_text(session, window) {
+                    send_keys(session, window, "")?;
+                    std::thread::sleep(std::time::Duration::from_secs(2));
+                } else {
+                    break;
+                }
             }
 
             if is_rate_limited(session, window) {
@@ -369,20 +423,37 @@ mod dispatch {
                 continue;
             }
 
-            let pane = capture_pane(session, window, 8)?;
-            if pane.contains("✻") || pane.contains("✶") || pane.contains("✽") || pane.contains("Bash") || pane.contains("Edit") || pane.contains("Read") {
-                eprintln!("[w{}] accepted on attempt {}", window, attempt);
+            let after = capture_pane(session, window, 30).unwrap_or_default();
+            let after_count = activity_count(&after);
+            if after_count > before_count {
+                eprintln!("[w{}] accepted on attempt {} (+{} activity marker(s))",
+                          window, attempt, after_count - before_count);
                 return Ok(());
             }
 
             if is_idle(session, window) {
+                // Message never submitted — try pressing Enter again
                 send_keys(session, window, "")?;
                 std::thread::sleep(base_delay);
             }
         }
 
-        eprintln!("[w{}] sent after {} attempts", window, max_retries);
+        eprintln!("[w{}] sent after {} attempts (no fresh activity detected)", window, max_retries);
         Ok(())
+    }
+
+    /// Count Claude Code activity markers (glyphs + tool-block headers).
+    /// A post-send snapshot with a *higher* count than pre-send = new activity.
+    fn activity_count(s: &str) -> usize {
+        let markers = ['✻', '✶', '✽', '●'];
+        let glyph_count: usize = s.chars().filter(|c| markers.contains(c)).count();
+        // Count tool-block headers that look like "● Bash(", "● Edit(", "● Read("
+        let tool_headers = s.matches("● Bash(").count()
+            + s.matches("● Edit(").count()
+            + s.matches("● Read(").count()
+            + s.matches("● Write(").count()
+            + s.matches("● Grep(").count();
+        glyph_count + tool_headers
     }
 }
 
@@ -399,7 +470,7 @@ mod broadcast {
                 eprintln!("[w{}] busy — skip", idx);
                 continue;
             }
-            dispatch::f10(session, idx, message)?;
+            dispatch::f10(session, idx, message, false)?;
             std::thread::sleep(std::time::Duration::from_secs(stagger));
         }
         eprintln!("broadcast complete");
@@ -543,6 +614,159 @@ mod status {
     }
 }
 
+mod follow {
+    use super::*;
+
+    /// f55: Live-render loop for a target pane. Clears + redraws capture-pane snapshot
+    /// every second. If `auto_close`, exits once content has been seen changing AND
+    /// then stable for 4 consecutive ticks at an IDLE prompt (handles fast-returning
+    /// commands that flip past the "working" state faster than the 1s poll).
+    pub fn f55(session: &str, window: &str, lines: usize, auto_close: bool) -> anyhow::Result<()> {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+
+        let mut saw_work = false;
+        let mut last_hash: u64 = 0;
+        let mut stable_idle_ticks = 0u32;
+
+        loop {
+            // Clear screen (ANSI) + draw header
+            print!("\x1b[2J\x1b[H");
+            println!("\x1b[1;36m── c2:{} live (auto-close: {}) ──\x1b[0m", window, auto_close);
+            let snap = capture_pane(session, window, lines).unwrap_or_default();
+            print!("{}", snap);
+            use std::io::Write;
+            let _ = std::io::stdout().flush();
+
+            if auto_close {
+                let mut hasher = DefaultHasher::new();
+                snap.hash(&mut hasher);
+                let h = hasher.finish();
+                let changed = last_hash != 0 && h != last_hash;
+                last_hash = h;
+
+                if changed {
+                    saw_work = true;
+                    stable_idle_ticks = 0;
+                } else if saw_work && is_idle(session, window) {
+                    stable_idle_ticks += 1;
+                    if stable_idle_ticks >= 4 {
+                        println!("\n\x1b[1;32m✔ {} IDLE + stable — closing\x1b[0m", window);
+                        std::thread::sleep(std::time::Duration::from_secs(2));
+                        return Ok(());
+                    }
+                }
+            }
+
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+    }
+
+    /// f56: Open a follow split in C2 window 0 on the given pane, then snap focus
+    /// back to the C2 pane (0.0). No dispatch — just watching.
+    pub fn f56(session: &str, window: &str, pct: u16) -> anyhow::Result<()> {
+        open_split(session, window, pct)
+    }
+
+    /// Shared helper: split C2 window 0 horizontally, run `tmux-harness follow`
+    /// inside the new pane, then return focus to the C2 pane (0.0).
+    pub fn open_split(session: &str, window: &str, pct: u16) -> anyhow::Result<()> {
+        let exe = std::env::current_exe()
+            .map_err(|e| anyhow::anyhow!("cannot locate tmux-harness binary: {}", e))?;
+        let exe_str = exe.to_string_lossy().to_string();
+        let c2_target = format!("{}:0", session);
+        let size = format!("{}%", pct);
+
+        // Verify C2 window exists
+        let wins = tmux(&["list-windows", "-t", session, "-F", "#{window_index}"])?;
+        if !wins.lines().any(|l| l.trim() == "0") {
+            anyhow::bail!("C2 window (index 0) not found in session '{}'", session);
+        }
+
+        // Build the command the split will run
+        let follow_cmd = format!(
+            "{} follow {} -s {}",
+            shell_escape(&exe_str),
+            shell_escape(window),
+            shell_escape(session),
+        );
+
+        // Split FROM pane 0.0 every time so new splits don't nest inside an
+        // existing follow pane.
+        //
+        // Layout picks based on @mobile tmux user option:
+        //   desktop (default): -h split + main-vertical → C2 left, followers right
+        //   mobile (@mobile=on): -v split + main-horizontal → C2 top, followers below
+        // Narrow phone terminals can't fit two readable columns side-by-side.
+        let c2_pane = format!("{}:0.0", session);
+        let _ = size;
+
+        // Detect orientation from the C2 window geometry. Terminal cells are
+        // ~2:1 tall-to-wide, so `width >= 2 * height` is the landscape threshold.
+        // Landscape → C2 left, followers right (main-vertical).
+        // Portrait  → C2 top,  followers below (main-horizontal).
+        let dims = tmux(&["display-message", "-p", "-t", &c2_target, "#{window_width} #{window_height}"])
+            .unwrap_or_default();
+        let (w, h) = {
+            let mut it = dims.trim().split_whitespace();
+            let w: u32 = it.next().and_then(|s| s.parse().ok()).unwrap_or(200);
+            let h: u32 = it.next().and_then(|s| s.parse().ok()).unwrap_or(50);
+            (w, h)
+        };
+        let landscape = w >= 2 * h;
+
+        let (split_dir, layout, size_opt, size_axis_val) = if landscape {
+            ("-h", "main-vertical",   "main-pane-width",  w)
+        } else {
+            ("-v", "main-horizontal", "main-pane-height", h)
+        };
+
+        let status = Command::new("tmux")
+            .args(["split-window", split_dir, "-t", &c2_pane, &follow_cmd])
+            .status()?;
+        if !status.success() {
+            anyhow::bail!("tmux split-window failed (exit {})", status.code().unwrap_or(-1));
+        }
+
+        let _ = Command::new("tmux")
+            .args(["select-layout", "-t", &c2_target, layout])
+            .status();
+
+        // Size the main (C2) pane to half the window along the appropriate axis
+        let main = (size_axis_val / 2).max(15);
+        let _ = Command::new("tmux")
+            .args(["set-window-option", "-t", &c2_target, size_opt, &main.to_string()])
+            .status();
+        let _ = Command::new("tmux")
+            .args(["select-layout", "-t", &c2_target, layout])
+            .status();
+
+        // Snap focus back to the C2 pane
+        let _ = Command::new("tmux")
+            .args(["select-pane", "-t", &c2_pane])
+            .status();
+
+        eprintln!("[follow] split on {} ({} {}x{} {}) — focus returned to C2",
+                  window, if landscape { "landscape" } else { "portrait" }, w, h, layout);
+        Ok(())
+    }
+
+    /// Minimal single-quote shell escape for embedding paths/args in a tmux split command.
+    fn shell_escape(s: &str) -> String {
+        let mut out = String::with_capacity(s.len() + 2);
+        out.push('\'');
+        for ch in s.chars() {
+            if ch == '\'' {
+                out.push_str("'\\''");
+            } else {
+                out.push(ch);
+            }
+        }
+        out.push('\'');
+        out
+    }
+}
+
 mod peek {
     use super::*;
     /// f50: Peek at pane — strips Claude Code chrome and tmux noise
@@ -624,9 +848,13 @@ mod unblock {
         let _ = std::fs::write(&lockfile, my_pid.to_string());
         eprintln!("unblock daemon running ({}s interval, pid={})", interval, my_pid);
 
-        // Cooldown: don't re-approve same window within 30s
-        let mut cooldowns: HashMap<String, Instant> = HashMap::new();
-        let cooldown_secs = 30;
+        // Cooldown keyed on (window, prompt-hash). A different prompt in the
+        // same window approves immediately. Same prompt still there after
+        // approval → brief backoff so we don't spam Enter into a stuck dialog.
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+        let mut cooldowns: HashMap<(String, u64), Instant> = HashMap::new();
+        let same_prompt_cooldown = 5;
 
         loop {
             let windows = tmux(&["list-windows", "-t", session, "-F", "#{window_index}"])?;
@@ -635,8 +863,14 @@ mod unblock {
                 let now = Instant::now();
 
                 if has_approval_prompt(session, idx) {
-                    if let Some(last) = cooldowns.get(idx) {
-                        if now.duration_since(*last).as_secs() < cooldown_secs {
+                    // Hash the visible prompt text — identifies THIS prompt uniquely
+                    let snap = capture_pane(session, idx, 15).unwrap_or_default();
+                    let mut h = DefaultHasher::new();
+                    snap.hash(&mut h);
+                    let key = (idx.to_string(), h.finish());
+
+                    if let Some(last) = cooldowns.get(&key) {
+                        if now.duration_since(*last).as_secs() < same_prompt_cooldown {
                             continue;
                         }
                     }
@@ -645,18 +879,19 @@ mod unblock {
                     let _ = Command::new("tmux").args(["send-keys", "-t", &target, option]).status();
                     std::thread::sleep(std::time::Duration::from_millis(300));
                     let _ = Command::new("tmux").args(["send-keys", "-t", &target, "Enter"]).status();
-                    cooldowns.insert(idx.to_string(), now);
-                    eprintln!("[w{}] approved (option {}, cooldown {}s)", idx, option, cooldown_secs);
+                    cooldowns.insert(key, now);
+                    eprintln!("[w{}] approved (option {})", idx, option);
                 }
                 if is_rate_limited(session, idx) {
-                    if let Some(last) = cooldowns.get(&format!("rl_{}", idx)) {
+                    // Rate-limit key: fixed sentinel hash per window, not prompt-based
+                    let rl_key = (format!("rl_{}", idx), 0u64);
+                    if let Some(last) = cooldowns.get(&rl_key) {
                         if now.duration_since(*last).as_secs() < 60 {
                             continue; // back off 60s on rate limits
                         }
                     }
-                    // Hit Enter to retry the last message
                     send_keys(session, idx, "")?;
-                    cooldowns.insert(format!("rl_{}", idx), now);
+                    cooldowns.insert(rl_key, now);
                     eprintln!("[w{}] rate limited — retry (cooldown 60s)", idx);
                 }
                 if has_pasted_text(session, idx) {
@@ -823,7 +1058,7 @@ mod backlog {
         let task = stack.pop().unwrap();
         write_stack(window, &stack);
         eprintln!("[{}] popped: {} ({} remaining)", window, task, stack.len());
-        dispatch::f10(session, window, &task)
+        dispatch::f10(session, window, &task, false)
     }
 
     /// f112: Show backlog (one pane or all)

@@ -8,7 +8,7 @@ edition = "2024"
 description = "Free AI orchestration via tmux + Claude Code. LangChain replacement. Zero Python. Zero cloud. Each pane is a siloed AI agent working on a project directory."
 license = "Unlicense"
 repository = "https://github.com/cochranblock/tmux-harness"
-keywords = ["tmux", "ai-orchestration", "langchain-alternative", "claude", "multi-agent"]
+keywords = ["tmux", "orchestration", "ai-agents", "claude", "multi-agent"]
 categories = ["command-line-utilities", "development-tools"]
 
 [dependencies]
@@ -24,7 +24,7 @@ default = []
 tests = ["exopack"]
 
 [dependencies.exopack]
-git = "https://github.com/cochranblock/exopack"
+version = "0.2"
 optional = true
 features = ["triple_sims"]
 
@@ -38,3 +38,29 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# P27 Diamond Rust Binary — Speed-Diamond (orchestration runtime)
+[profile.diamond]
+inherits = "release"
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true
+panic = "abort"
+overflow-checks = false
+debug = false
+incremental = false
+split-debuginfo = "off"
+
+# P27 Diamond Rust Binary — Size-Diamond (edge/embedded)
+[profile.diamond-edge]
+inherits = "release"
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+strip = true
+panic = "abort"
+overflow-checks = false
+debug = false
+incremental = false
+split-debuginfo = "off"

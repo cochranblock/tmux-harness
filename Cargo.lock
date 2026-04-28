@@ -139,8 +139,9 @@ checksum = "877a4ace8713b0bcf2a4e7eec82529c029f1d0619886d18145fea96c3ffe5c0f"
 
 [[package]]
 name = "exopack"
-version = "0.2.0"
-source = "git+https://github.com/cochranblock/exopack#bddaf005ce9157b13df15c03009484e80338ec9b"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6dd74976b01ef5cfb3da785ba79e25854582008632fdcc4096ca9ea2174c2e8f"
 
 [[package]]
 name = "getrandom"
