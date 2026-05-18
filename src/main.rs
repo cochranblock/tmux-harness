@@ -95,6 +95,13 @@ enum Cmd {
     Unblock {
         #[arg(short, long, default_value = DEFAULT_SESSION)]
         session: String,
+        /// Watch every live tmux session (overrides --session)
+        #[arg(short, long)]
+        all: bool,
+        /// Detect and log dialogs but never send keys. Use this to verify the
+        /// heuristic against your live tmux setup before letting the daemon fire.
+        #[arg(short = 'n', long)]
+        dry_run: bool,
         /// Poll interval in seconds
         #[arg(short = 'i', long, default_value = "3")]
         interval: u64,
@@ -196,7 +203,7 @@ fn main() -> anyhow::Result<()> {
         Cmd::Peek { window, lines, session } => peek::f50(&session, &window, lines),
         Cmd::Follow { window, session, lines, no_auto_close } => follow::f55(&session, &window, lines, !no_auto_close),
         Cmd::Watch { window, session, pct } => follow::f56(&session, &window, pct),
-        Cmd::Unblock { session, interval } => unblock::f60(&session, interval),
+        Cmd::Unblock { session, all, dry_run, interval } => unblock::f60(&session, all, dry_run, interval),
         Cmd::Qa { session } => qa::f70(&session),
         Cmd::Layout { session } => layout::f80(&session),
         Cmd::Mobile { session } => mode::f90(&session),
@@ -220,16 +227,34 @@ fn tmux(args: &[&str]) -> anyhow::Result<String> {
 
 /// f2: Send keys to a pane
 fn send_keys(session: &str, window: &str, msg: &str) -> anyhow::Result<()> {
-    Command::new("tmux")
-        .args(["send-keys", "-t", &format!("{}:{}", session, window), msg, "Enter"])
-        .status()?;
+    let target = format!("{}:{}", session, window);
+    if msg.is_empty() {
+        // Empty msg = just press Enter (used to flush [Pasted text] blocks).
+        Command::new("tmux")
+            .args(["send-keys", "-t", &target, "Enter"])
+            .status()?;
+    } else {
+        // C-u clears any pre-filled suggestion in Claude Code's input box before we
+        // type. Without it, post-2026 builds concatenate auto-fill text onto our
+        // keystrokes and produce garbage prompts on freshly-spawned panes.
+        Command::new("tmux")
+            .args(["send-keys", "-t", &target, "C-u", msg, "Enter"])
+            .status()?;
+    }
     Ok(())
 }
 
 /// f3: Capture pane output
-fn capture_pane(session: &str, window: &str, lines: usize) -> anyhow::Result<String> {
+/// Capture the pane's currently visible region (no scrollback).
+///
+/// Earlier versions used `-S -<lines>` to also pull scrollback, which made
+/// has_approval_prompt false-fire when an operator pane (e.g. C2 running
+/// `tmux-harness peek` or `capture-pane`) had OTHER panes' dialog text in
+/// its own scrollback. Visible-only is what reflects current pane state.
+/// The `_lines` parameter is retained for call-site compatibility.
+fn capture_pane(session: &str, window: &str, _lines: usize) -> anyhow::Result<String> {
     let out = Command::new("tmux")
-        .args(["capture-pane", "-t", &format!("{}:{}", session, window), "-p", "-S", &format!("-{}", lines)])
+        .args(["capture-pane", "-t", &format!("{}:{}", session, window), "-p"])
         .output()?;
     Ok(String::from_utf8_lossy(&out.stdout).to_string())
 }
@@ -259,19 +284,79 @@ fn is_rate_limited(session: &str, window: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// f7: Check if pane has any approval prompt (permission, plan, trust, allow)
+/// f7: Check if pane has any approval prompt (permission, plan, trust, allow).
+///
+/// Gate on TWO conditions:
+///   1. "Esc to cancel" (the dialog footer) appears in the visible region,
+///      AND everything below it is either blank or a task-list line (the
+///      Claude Code UI renders the active TodoWrite plan below the dialog
+///      footer with markers like "✔", "◼", "◻", "N tasks ..."). The
+///      task-list-or-blank rule preserves the original recursive-fire guard:
+///      a shell pane that echoed `capture-pane` output has a bash prompt
+///      below the echoed footer, which won't match task-list shape, so it
+///      still rejects. Idle Claude panes end with "esc to interrupt" or
+///      "? for shortcuts" — no "Esc to cancel" at all.
+///   2. One of the prompt phrases ("Do you want to proceed", etc) appears
+///      somewhere in the visible pane.
 fn has_approval_prompt(session: &str, window: &str) -> bool {
-    capture_pane(session, window, 15)
-        .map(|s| {
-            s.contains("Do you want to proceed")
-                || s.contains("Would you like to proceed")
-                || s.contains("Yes, auto-accept")
-                || s.contains("Yes, and don")
-                || s.contains("Yes, allow")
-                || s.contains("Trust this folder")
-                || s.contains("Esc to cancel")
-        })
-        .unwrap_or(false)
+    match capture_pane(session, window, 0) {
+        Ok(s) => visible_has_approval_prompt(&s),
+        Err(_) => false,
+    }
+}
+
+fn visible_has_approval_prompt(visible: &str) -> bool {
+    // Claude Code's dialog mode REPLACES the normal input bar — so the
+    // lowercase "esc to interrupt" footer can't legitimately appear in the
+    // same pane render as the dialog's "Esc to cancel". If both are visible,
+    // the dialog text is echoed scrollback from another pane.
+    if visible.contains("esc to interrupt") {
+        return false;
+    }
+    let lines: Vec<&str> = visible.lines().collect();
+    let footer_idx = match lines.iter().rposition(|l| l.contains("Esc to cancel")) {
+        Some(i) => i,
+        None => return false,
+    };
+    for line in &lines[footer_idx + 1..] {
+        if !is_task_list_or_blank(line) {
+            return false;
+        }
+    }
+    visible.contains("Do you want to proceed")
+        || visible.contains("Would you like to proceed")
+        || visible.contains("Yes, auto-accept")
+        || visible.contains("Yes, and don")
+        || visible.contains("Yes, allow")
+        || visible.contains("Trust this folder")
+}
+
+/// Lines Claude Code renders for the active TodoWrite plan beneath the dialog
+/// footer. Anything not matching this shape (e.g. a bash `$` prompt left by
+/// echoed `capture-pane` output) means we're not looking at a real dialog.
+fn is_task_list_or_blank(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    // Task rows: "✔ done", "◼ in-progress", "◻ open" (sometimes with a
+    // leading "  ◼" indent — trim already stripped it).
+    if let Some(first) = trimmed.chars().next() {
+        if first == '✔' || first == '◼' || first == '◻' {
+            return true;
+        }
+    }
+    // Header row: "N tasks (X done, Y in progress, Z open)".
+    if trimmed.contains(" tasks ")
+        && (trimmed.contains("done") || trimmed.contains("in progress") || trimmed.contains("open"))
+    {
+        return true;
+    }
+    // Overflow indicator when the plan has more rows than fit: "  … +3 more".
+    if trimmed.starts_with("…") || trimmed.starts_with("...") {
+        return true;
+    }
+    false
 }
 
 /// f8: Detect which option to pick. Returns "1" for most prompts,
@@ -417,7 +502,11 @@ mod dispatch {
             if has_approval_prompt(session, window) {
                 let option = pick_option(session, window);
                 let target = format!("{}:{}", session, window);
-                let _ = Command::new("tmux").args(["send-keys", "-t", &target, option]).status();
+                // C-u guards against false-positive approval detection: if the heuristic
+                // misfired (e.g. matched against auto-fill suggestion text), C-u clears the
+                // input box so the option digit doesn't get concatenated and submitted as
+                // a prompt — which is what produced the "endlessly typing 1" feedback loop.
+                let _ = Command::new("tmux").args(["send-keys", "-t", &target, "C-u", option]).status();
                 std::thread::sleep(std::time::Duration::from_millis(300));
                 let _ = Command::new("tmux").args(["send-keys", "-t", &target, "Enter"]).status();
                 continue;
@@ -818,38 +907,46 @@ mod peek {
 
 mod unblock {
     use super::*;
-    /// f60: Unblock daemon — self-kills older instances, tracks cooldowns
-    pub fn f60(session: &str, interval: u64) -> anyhow::Result<()> {
+    /// f60: Unblock daemon — self-kills older instances, tracks cooldowns.
+    /// When `all` is true, walks every live tmux session each tick instead of one.
+    /// When `dry_run` is true, logs detections but never sends keys (use to
+    /// verify the heuristic against your live tmux setup before going live).
+    pub fn f60(session: &str, all: bool, dry_run: bool, interval: u64) -> anyhow::Result<()> {
         use std::collections::HashMap;
         use std::time::Instant;
 
-        // Gemini Man: write PID to lockfile, kill old instance via lockfile, take over
-        let lockfile = dirs::home_dir()
-            .unwrap_or_else(|| std::path::PathBuf::from("/tmp"))
-            .join(".kova")
-            .join("unblock.pid");
+        // Gemini Man: write PID to lockfile, kill old instance via lockfile, take over.
+        // Dry-run mode skips lockfile management entirely so it can run alongside a
+        // live daemon without disturbing it.
         let my_pid = std::process::id();
+        if !dry_run {
+            let lockfile = dirs::home_dir()
+                .unwrap_or_else(|| std::path::PathBuf::from("/tmp"))
+                .join(".kova")
+                .join("unblock.pid");
 
-        // Kill old instance from lockfile (not pgrep — avoids matching ourselves)
-        if let Ok(old_pid_str) = std::fs::read_to_string(&lockfile) {
-            if let Ok(old_pid) = old_pid_str.trim().parse::<u32>() {
-                if old_pid != my_pid {
-                    let _ = Command::new("kill").arg(old_pid.to_string()).status();
-                    eprintln!("[unblock] killed old instance pid={}", old_pid);
-                    std::thread::sleep(std::time::Duration::from_millis(500));
+            if let Ok(old_pid_str) = std::fs::read_to_string(&lockfile) {
+                if let Ok(old_pid) = old_pid_str.trim().parse::<u32>() {
+                    if old_pid != my_pid {
+                        let _ = Command::new("kill").arg(old_pid.to_string()).status();
+                        eprintln!("[unblock] killed old instance pid={}", old_pid);
+                        std::thread::sleep(std::time::Duration::from_millis(500));
+                    }
                 }
             }
+
+            if let Some(parent) = lockfile.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(&lockfile, my_pid.to_string());
         }
 
-        // Write our PID
-        if let Some(parent) = lockfile.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let _ = std::fs::write(&lockfile, my_pid.to_string());
-        eprintln!("unblock daemon running ({}s interval, pid={})", interval, my_pid);
+        let scope = if all { "all sessions".to_string() } else { format!("session {}", session) };
+        let mode = if dry_run { " DRY-RUN" } else { "" };
+        eprintln!("unblock daemon running{} ({}, {}s interval, pid={})", mode, scope, interval, my_pid);
 
-        // Cooldown keyed on (window, prompt-hash). A different prompt in the
-        // same window approves immediately. Same prompt still there after
+        // Cooldown keyed on (session:window, prompt-hash). A different prompt in
+        // the same pane approves immediately. Same prompt still there after
         // approval → brief backoff so we don't spam Enter into a stuck dialog.
         use std::collections::hash_map::DefaultHasher;
         use std::hash::{Hash, Hasher};
@@ -857,46 +954,80 @@ mod unblock {
         let same_prompt_cooldown = 5;
 
         loop {
-            let windows = tmux(&["list-windows", "-t", session, "-F", "#{window_index}"])?;
-            for idx in windows.lines() {
-                if idx == "0" { continue; }
-                let now = Instant::now();
+            let sessions: Vec<String> = if all {
+                match tmux(&["list-sessions", "-F", "#{session_name}"]) {
+                    Ok(s) => s.lines().map(|l| l.to_string()).collect(),
+                    Err(_) => Vec::new(),
+                }
+            } else {
+                vec![session.to_string()]
+            };
 
-                if has_approval_prompt(session, idx) {
-                    // Hash the visible prompt text — identifies THIS prompt uniquely
-                    let snap = capture_pane(session, idx, 15).unwrap_or_default();
-                    let mut h = DefaultHasher::new();
-                    snap.hash(&mut h);
-                    let key = (idx.to_string(), h.finish());
+            for sess in &sessions {
+                let windows = match tmux(&["list-windows", "-t", sess, "-F", "#{window_index}"]) {
+                    Ok(w) => w,
+                    Err(_) => continue,
+                };
+                for idx in windows.lines() {
+                    let now = Instant::now();
+                    let pane_id = format!("{}:{}", sess, idx);
 
-                    if let Some(last) = cooldowns.get(&key) {
-                        if now.duration_since(*last).as_secs() < same_prompt_cooldown {
+                    if has_approval_prompt(sess, idx) {
+                        // Confirm: if the pane was just rendering bash output ending
+                        // in dialog footer text and is about to redraw a Claude Code
+                        // idle UI on top of it, the prompt evaporates within ~100ms.
+                        // Real dialogs persist until the user (or we) answer them.
+                        std::thread::sleep(std::time::Duration::from_millis(900));
+                        if !has_approval_prompt(sess, idx) {
                             continue;
                         }
+                        let snap = capture_pane(sess, idx, 0).unwrap_or_default();
+                        let mut h = DefaultHasher::new();
+                        snap.hash(&mut h);
+                        let key = (pane_id.clone(), h.finish());
+
+                        if let Some(last) = cooldowns.get(&key) {
+                            if now.duration_since(*last).as_secs() < same_prompt_cooldown {
+                                continue;
+                            }
+                        }
+                        let option = pick_option(sess, idx);
+                        if dry_run {
+                            eprintln!("[{}] DRY-RUN would approve (option {})", pane_id, option);
+                        } else {
+                            let target = pane_id.clone();
+                            // C-u prevents a false approval-prompt detection from typing the
+                            // digit into the input box. Harmless on real dialogs.
+                            let _ = Command::new("tmux").args(["send-keys", "-t", &target, "C-u", option]).status();
+                            std::thread::sleep(std::time::Duration::from_millis(300));
+                            let _ = Command::new("tmux").args(["send-keys", "-t", &target, "Enter"]).status();
+                            eprintln!("[{}] approved (option {})", pane_id, option);
+                        }
+                        cooldowns.insert(key, now);
                     }
-                    let option = pick_option(session, idx);
-                    let target = format!("{}:{}", session, idx);
-                    let _ = Command::new("tmux").args(["send-keys", "-t", &target, option]).status();
-                    std::thread::sleep(std::time::Duration::from_millis(300));
-                    let _ = Command::new("tmux").args(["send-keys", "-t", &target, "Enter"]).status();
-                    cooldowns.insert(key, now);
-                    eprintln!("[w{}] approved (option {})", idx, option);
-                }
-                if is_rate_limited(session, idx) {
-                    // Rate-limit key: fixed sentinel hash per window, not prompt-based
-                    let rl_key = (format!("rl_{}", idx), 0u64);
-                    if let Some(last) = cooldowns.get(&rl_key) {
-                        if now.duration_since(*last).as_secs() < 60 {
-                            continue; // back off 60s on rate limits
+                    if is_rate_limited(sess, idx) {
+                        let rl_key = (format!("rl_{}", pane_id), 0u64);
+                        if let Some(last) = cooldowns.get(&rl_key) {
+                            if now.duration_since(*last).as_secs() < 60 {
+                                continue;
+                            }
+                        }
+                        if dry_run {
+                            eprintln!("[{}] DRY-RUN would press Enter (rate limit retry)", pane_id);
+                        } else {
+                            send_keys(sess, idx, "")?;
+                            eprintln!("[{}] rate limited — retry (cooldown 60s)", pane_id);
+                        }
+                        cooldowns.insert(rl_key, now);
+                    }
+                    if has_pasted_text(sess, idx) {
+                        if dry_run {
+                            eprintln!("[{}] DRY-RUN would flush pasted text", pane_id);
+                        } else {
+                            send_keys(sess, idx, "")?;
+                            eprintln!("[{}] flushed pasted text", pane_id);
                         }
                     }
-                    send_keys(session, idx, "")?;
-                    cooldowns.insert(rl_key, now);
-                    eprintln!("[w{}] rate limited — retry (cooldown 60s)", idx);
-                }
-                if has_pasted_text(session, idx) {
-                    send_keys(session, idx, "")?;
-                    eprintln!("[w{}] flushed pasted text", idx);
                 }
             }
             std::thread::sleep(std::time::Duration::from_secs(interval));
@@ -985,10 +1116,13 @@ mod focus {
     pub fn f100(session: &str, window: &str, cmd: Option<&str>) -> anyhow::Result<()> {
         // Select the target window
         let target = format!("{}:{}", session, window);
-        Command::new("tmux")
+        let status = Command::new("tmux")
             .args(["select-window", "-t", &target])
-            .status()
-            .map_err(|_| anyhow::anyhow!("window '{}' not found", window))?;
+            .stderr(std::process::Stdio::null())
+            .status()?;
+        if !status.success() {
+            anyhow::bail!("window '{}' not found in session '{}'", window, session);
+        }
 
         if let Some(c) = cmd {
             // Run command, then auto-return to C2
@@ -1190,5 +1324,93 @@ mod scaffold {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod approval_prompt_tests {
+    use super::visible_has_approval_prompt;
+
+    #[test]
+    fn dialog_with_task_list_below_footer_fires() {
+        // Real c2:5 capture: Claude Code permission dialog with the active
+        // TodoWrite plan rendered below the "Esc to cancel" footer.
+        let capture = "\
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. Yes, and don't ask again for: lscpu
+   3. No
+
+ Esc to cancel · Tab to amend
+
+  2 tasks (1 done, 1 in progress, 0 open)
+  ✔ Audit current model state (sizes, recent runs, sample quality)
+  ◼ Recommend next training step
+";
+        assert!(visible_has_approval_prompt(capture));
+    }
+
+    #[test]
+    fn dialog_with_no_tasks_still_fires() {
+        let capture = "\
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. No
+
+ Esc to cancel · Tab to amend
+";
+        assert!(visible_has_approval_prompt(capture));
+    }
+
+    #[test]
+    fn idle_claude_pane_does_not_fire() {
+        let capture = "\
+● Some output line
+❯
+─────────────────────
+  esc to interrupt
+";
+        assert!(!visible_has_approval_prompt(capture));
+    }
+
+    #[test]
+    fn echoed_dialog_in_working_claude_pane_does_not_fire() {
+        // Operator pane (a Claude Code pane) whose tool output echoed
+        // another pane's dialog text — "Esc to cancel" is in scrollback,
+        // but the live Claude UI footer "esc to interrupt" is still
+        // visible below. Mutual-exclusion guard rejects.
+        let capture = "\
+[tool output]
+ Esc to cancel · Tab to amend
+  2 tasks (1 done, 1 in progress, 0 open)
+  ◼ work
+[more output]
+❯
+  esc to interrupt
+";
+        assert!(!visible_has_approval_prompt(capture));
+    }
+
+    #[test]
+    fn echoed_dialog_in_bash_pane_does_not_fire() {
+        // Bash shell that ran `tmux capture-pane -p` and now sits at a
+        // shell prompt below the echoed footer. No task-list shape
+        // between footer and prompt, so the post-footer scan rejects.
+        let capture = "\
+ Do you want to proceed?
+ Esc to cancel · Tab to amend
+user@host:~$
+";
+        assert!(!visible_has_approval_prompt(capture));
+    }
+
+    #[test]
+    fn missing_prompt_phrase_does_not_fire() {
+        // "Esc to cancel" alone is not enough — needs a prompt phrase too.
+        let capture = "\
+some text
+ Esc to cancel · Tab to amend
+";
+        assert!(!visible_has_approval_prompt(capture));
     }
 }
